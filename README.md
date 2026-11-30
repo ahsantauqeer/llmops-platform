@@ -2,8 +2,40 @@
 
 A small gateway that puts several LLM backends behind one API. It handles authentication, alias-based routing, failover, caching, request records and metrics. Clients call one OpenAI-style endpoint and ask for an alias such as `fast`. The platform decides which backend serves the request and records what happened.
 
-> Status: working development build, tested locally on Windows 11 with an 8 GB laptop CPU and Ollama (`qwen2.5:1.5b`, `qwen3.5:4b`).
+> Status: working development build, tested locally on Windows 11 with an 8 GB laptop CPU and Ollama (`qwen2.5:1.5b`, `qwen3.5:4b`), plus Groq (`gpt-oss-120b`).
 > It is not a hardened public service (see [Limitations](#limitations)).
+
+📘 **[Technical documentation](docs/TECHNICAL_DOCUMENTATION.md):** architecture, request lifecycle, the 17 design decisions and their trade-offs, problems found during testing, and measured results.
+
+## Screenshots
+
+These are from the built-in operations dashboard (`/dashboard`), showing real traffic from one day of development, benchmarks, load tests and fault injection.
+
+**Overview and provider health**
+
+![Dashboard overview](docs/images/dashboard-overview.jpg)
+
+- 1,490 requests at a 0.5% error rate. All 7 errors were deliberate tests: 5 hit the intentionally dead demo backend, and 2 asked for an unknown alias.
+- 8 fallbacks, and 109 streamed requests.
+- `dead-backend` is correctly detected as unhealthy by the active health checker.
+- The cache hit ratio is low because the benchmarks deliberately bypass the cache to measure real inference. Measured separately, caching cut median latency from 4.8 s to 30 ms.
+
+**Latency, time to first token and tokens by model**
+
+![Latency by model](docs/images/dashboard-latency-by-model.jpg)
+
+- **Gateway overhead** (mock backend): p50 0.1 ms.
+- **Groq:** 0.46 s to first token.
+- **Local 1.5B:** 0.69 s to first token. Its tail latency comes from deliberate queueing in the load test.
+- **Local 4B:** 9–12 s per answer on CPU.
+- **The single 771 s request** is a real RAM-exhaustion incident: two timeouts in a row on a model paged to disk. It's documented as the motivation for a request-deadline budget ([details](docs/TECHNICAL_DOCUMENTATION.md#92-latency-and-usage-by-model)).
+
+**Recent requests with routing decisions**
+
+![Recent requests](docs/images/dashboard-recent-requests.jpg)
+
+- Every request shows the model that served it, its time to first token, and whether it was streamed, cached or used a fallback.
+- The `route_reason` explains each decision. For example, `primary dead-primary unhealthy -> mock-secondary` shows the failover skipping a dead backend before even trying it.
 
 ## Feature status
 
