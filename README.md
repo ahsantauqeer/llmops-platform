@@ -7,7 +7,7 @@ A small gateway that puts several LLM backends behind one API. It handles authen
 > Status: working development build, tested locally on Windows 11 with an 8 GB laptop CPU and Ollama (`qwen2.5:1.5b`, `qwen3.5:4b`), plus Groq (`gpt-oss-120b`).
 > It is not a hardened public service (see [Limitations](#limitations)).
 
-📘 **[Technical documentation](docs/TECHNICAL_DOCUMENTATION.md):** architecture, request lifecycle, the 17 design decisions and their trade-offs, problems found during testing, and measured results.
+ **[Technical documentation](docs/TECHNICAL_DOCUMENTATION.md):** architecture, request lifecycle, the 17 design decisions and their trade-offs, problems found during testing, and measured results.
 
 ## Screenshots
 
@@ -43,33 +43,21 @@ These are from the built-in operations dashboard (`/dashboard`), showing real tr
 
 | Feature (spec milestone) | Status |
 |---|---|
-| M1: Single-model gateway (FastAPI + Ollama adapter + health) | ✅ complete, tested live |
-| M2: Model registry (providers/models in DB, aliases, enable/disable via API) | ✅ complete |
-| M3: Deterministic routing, timeouts, bounded retries, fallback | ✅ complete, failure tests |
-| M4: Request records (ID, status, latency, tokens, route reason) | ✅ complete |
-| M5: Metrics: Prometheus `/metrics`, built-in `/dashboard`, Grafana dashboard | ✅ built-in dashboard and Grafana (via Docker) both verified with live data |
-| M6: Caching: exact-match, tenant-scoped, TTL, size cap, hit/miss metrics | ✅ memory and Redis backends verified; Redis outage handled with a circuit breaker |
-| PostgreSQL persistence | ✅ verified via Docker (SQLite remains the lightweight default) |
-| M7: Auth (hashed keys, scopes), rate limits, integration tests, benchmarks | ✅ complete |
-| M8: Second provider type (OpenAI-compatible: vLLM / Groq / OpenRouter …) | ✅ verified against Ollama's `/v1` endpoint **and hosted Groq** (GPT-OSS 120B); hosted → local failover tested live |
-| Load test at controlled concurrency | ✅ gateway (1/8/32 clients) and real models (1 vs 4 clients); found and fixed a SQLite bottleneck |
-| Answer-quality evaluation (deterministic, 12 items) | ✅ `scripts/quality_eval.py` across all three model tiers |
-| Streaming (SSE, OpenAI chunk format) with time-to-first-token metrics | ✅ complete, tested live on both adapters |
-| Semantic cache, quotas, Kubernetes | ⏳ future work |
+| M1: Single-model gateway (FastAPI + Ollama adapter + health) |  complete, tested live |
+| M2: Model registry (providers/models in DB, aliases, enable/disable via API) |  complete |
+| M3: Deterministic routing, timeouts, bounded retries, fallback |  complete, failure tests |
+| M4: Request records (ID, status, latency, tokens, route reason) |  complete |
+| M5: Metrics: Prometheus `/metrics`, built-in `/dashboard`, Grafana dashboard |  built-in dashboard and Grafana (via Docker) both verified with live data |
+| M6: Caching: exact-match, tenant-scoped, TTL, size cap, hit/miss metrics |  memory and Redis backends verified; Redis outage handled with a circuit breaker |
+| PostgreSQL persistence |  verified via Docker (SQLite remains the lightweight default) |
+| M7: Auth (hashed keys, scopes), rate limits, integration tests, benchmarks | complete |
+| M8: Second provider type (OpenAI-compatible: vLLM / Groq / OpenRouter …) | verified against Ollama's `/v1` endpoint **and hosted Groq** (GPT-OSS 120B); hosted → local failover tested live |
+| Load test at controlled concurrency |  gateway (1/8/32 clients) and real models (1 vs 4 clients); found and fixed a SQLite bottleneck |
+| Answer-quality evaluation (deterministic, 12 items) |  `scripts/quality_eval.py` across all three model tiers |
+| Streaming (SSE, OpenAI chunk format) with time-to-first-token metrics |  complete, tested live on both adapters |
+| Semantic cache, quotas, Kubernetes |  future work |
 
-## Changes from the original design document
 
-| Spec said | What was built | Why |
-|---|---|---|
-| PostgreSQL + Redis + Prometheus + Grafana via Docker Compose from the start | **SQLite + in-memory cache by default**, with PostgreSQL and Redis as one-line config switches. Compose file is optional. | The platform must run with zero infrastructure on an 8 GB machine. The Docker stack was added and verified later as an option. |
-| Grafana as the only dashboard | Added a **built-in `/dashboard`** (no Docker needed) that reads the request records. Grafana stays optional. | You can see live metrics immediately. |
-| vLLM adapter | **Generic OpenAI-compatible adapter** | vLLM needs an NVIDIA GPU. The same adapter talks to vLLM, Groq, OpenRouter, LM Studio and OpenAI, so it covers vLLM later with no code change. |
-| A second provider | Ollama's **OpenAI-compatible `/v1` endpoint** used as provider #2 | Shows two adapter types on one machine without loading a second model. |
-| `migrations/` (Alembic) | Tables created from ORM models at startup | Simpler for a single-developer build. Add Alembic before schemas change in a shared deployment. |
-| Fault-injection tests | Added a **mock provider** and a deliberately **dead backend** (`failover-demo` alias) | Failover can be demonstrated and tested on demand. |
-| — | Per-provider **concurrency limit** (1 for Ollama) | On 8 GB, parallel generations cause swapping. Extra requests queue instead. |
-| — | Thinking disabled per model (`think: false` / `reasoning_effort: none`) | `qwen3.5` thinks by default, which multiplies latency on CPU. |
-| Port 8000 | **Port 8100** | Another app on this machine already uses 8000. |
 
 ## Architecture
 
@@ -466,7 +454,7 @@ What this shows:
 
 ---
 
-## Optional: Docker stack (PostgreSQL, Redis, Prometheus, Grafana) (manual)
+## Docker stack (PostgreSQL, Redis, Prometheus, Grafana) (manual)
 
 **Tested on the dev machine** (Docker Desktop 29.9.3, WSL 2 backend, 30 Nov 2026). All four containers together used about 115 MB of RAM.
 
@@ -529,7 +517,7 @@ Switching to Postgres starts from an empty database, so it is re-seeded from `co
 - SQLite is fine for one gateway process (WAL mode, ~100+ req/s). Use PostgreSQL for several processes.
 - The Docker stack was verified with one gateway process. Running several gateway processes against shared PostgreSQL and Redis is supported by the design, but it hasn't been load-tested.
 
-## Resume wording (only what's implemented and measured)
+
 
 > **LLMOps Platform: Multi-Provider LLM Gateway & Observability** (Python, FastAPI, SQLAlchemy, PostgreSQL, Redis, Prometheus, Grafana, Docker, Ollama, Groq)
 > Built a centralised LLM gateway routing between local (Ollama) and hosted (Groq) models through one OpenAI-compatible API. It provides alias-based routing with health-aware failover, bounded retries and timeouts, SSE streaming with time-to-first-token telemetry, tenant-scoped response caching, hashed API-key auth, rate limiting, request telemetry, Prometheus metrics and an operations dashboard. Covered by 97 automated tests running in GitHub Actions CI. Verified on SQLite and on PostgreSQL + Redis (Docker), with Grafana dashboards.
@@ -538,4 +526,4 @@ Switching to Postgres starts from an empty database, so it is re-seeded from `co
 > - Built a deterministic 12-item quality evaluation across three model tiers (1.5B local: 8/12, 4B local: 10/12, 120B hosted: 12/12) to justify routing aliases.
 > - Measured 0.35 s median time-to-first-token on the 1.5B model, and caching cut repeated-request latency from 4.8 s to 30 ms.
 
-Re-measure with more runs before using numbers.
+
