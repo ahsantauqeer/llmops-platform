@@ -56,7 +56,8 @@ class Container:
             self.cache_backend = MemoryCache(max_entries=s.cache_max_entries)
         self.cache = ResponseCache(self.cache_backend, s.cache_ttl_s, s.cache_max_response_bytes) \
             if s.cache_enabled else None
-        self.rate_limiter = RateLimiter(s.rate_limit_per_minute, redis_client)
+        self.rate_limiter = RateLimiter(s.rate_limit_per_minute, redis_client,
+                                        breaker=getattr(self.cache_backend, "breaker", None))
         self.inference = InferenceService(s, self.registry, self.health, self.cache, self.request_log)
 
         if run_health_loop:

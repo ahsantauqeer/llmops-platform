@@ -79,3 +79,71 @@ async def test_oversized_response_not_cached():
     rc = ResponseCache(MemoryCache(), ttl_s=10, max_response_bytes=50)
     assert await rc.set("k", {"content": "x" * 100}) is False
     assert await rc.get("k") is None
+
+
+class FlakyRedisClient:
+    """Stands in for redis.asyncio: counts calls and fails while `down`."""
+
+    def __init__(self):
+        self.down = True
+        self.calls = 0
+
+    async def get(self, key):
+        self.calls += 1
+        if self.down:
+            raise TimeoutError("redis timeout")
+        return None
+
+    async def set(self, key, value, ex=None):
+        self.calls += 1
+        if self.down:
+            raise TimeoutError("redis timeout")
+
+    async def incr(self, key):
+        self.calls += 1
+        if self.down:
+            raise TimeoutError("redis timeout")
+        return 1
+
+    async def expire(self, key, ttl):
+        pass
+
+    async def ping(self):
+        return not self.down
+
+
+def make_redis_cache(t):
+    from app.services.cache import CircuitBreaker, RedisCache
+    rc = RedisCache.__new__(RedisCache)  # skip real connection setup
+    rc.client = FlakyRedisClient()
+    rc.breaker = CircuitBreaker("redis", cooldown_s=10, clock=lambda: t[0])
+    return rc
+
+
+async def test_circuit_breaker_skips_redis_after_failure():
+    t = [0.0]
+    backend = make_redis_cache(t)
+    cache = ResponseCache(backend, ttl_s=10, max_response_bytes=1000)
+    assert await cache.get("k") is None          # real attempt fails -> circuit opens
+    assert backend.client.calls == 1
+    for _ in range(5):                             # while open: no Redis calls at all
+        assert await cache.get("k") is None
+        assert await cache.set("k", {"a": 1}) is False
+    assert backend.client.calls == 1
+    t[0] = 11                                      # cooldown over -> tries Redis again
+    backend.client.down = False
+    assert await cache.get("k") is None
+    assert backend.client.calls == 2 and not backend.breaker.is_open
+
+
+async def test_rate_limiter_shares_breaker_and_falls_back_to_memory():
+    from app.services.rate_limit import RateLimiter
+    t = [0.0]
+    backend = make_redis_cache(t)
+    rl = RateLimiter(100, redis_client=backend.client, breaker=backend.breaker, clock=lambda: 120.0)
+    await rl.check("k")                            # Redis fails -> trips shared breaker, counts in memory
+    calls = backend.client.calls
+    await rl.check("k")
+    await ResponseCache(backend, 10, 1000).get("x")  # cache also skips Redis now
+    assert backend.client.calls == calls
+    assert rl._counts[("k", 2)] == 2

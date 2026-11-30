@@ -43,6 +43,37 @@ def is_cacheable(*, enabled: bool, cache_flag: bool | None, temperature: float |
     return temperature is not None and temperature <= max_temperature
 
 
+class CircuitOpenError(ConnectionError):
+    """Raised instantly instead of waiting on a dependency known to be down."""
+
+
+class CircuitBreaker:
+    """After a failure, skip the dependency for `cooldown_s` instead of paying its timeout on every request.
+
+    Found by a live Redis-outage test: without it, each request waited ~2 s per Redis call
+    (rate limit + cache read + cache write = ~6 s) before failing open.
+    """
+
+    def __init__(self, name: str, cooldown_s: float = 10.0, clock=time.monotonic):
+        self.name = name
+        self.cooldown_s = cooldown_s
+        self.clock = clock
+        self.open_until = 0.0
+
+    @property
+    def is_open(self) -> bool:
+        return self.clock() < self.open_until
+
+    def trip(self) -> None:
+        if not self.is_open:
+            log_event(logger, "circuit opened; using fallback", logging.WARNING, dependency=self.name,
+                      cooldown_s=self.cooldown_s)
+        self.open_until = self.clock() + self.cooldown_s
+
+    def reset(self) -> None:
+        self.open_until = 0.0
+
+
 class MemoryCache:
     backend = "memory"
 
@@ -78,22 +109,35 @@ class MemoryCache:
 class RedisCache:
     backend = "redis"
 
-    def __init__(self, url: str):
+    def __init__(self, url: str, breaker: "CircuitBreaker | None" = None):
         import redis.asyncio as redis  # optional dependency path
 
-        self.client = redis.from_url(url, socket_connect_timeout=2, socket_timeout=2, decode_responses=True)
+        self.client = redis.from_url(url, socket_connect_timeout=1, socket_timeout=1, decode_responses=True)
+        self.breaker = breaker or CircuitBreaker("redis")
+
+    async def _guarded(self, coro_fn):
+        if self.breaker.is_open:
+            raise CircuitOpenError("redis circuit open")
+        try:
+            return await coro_fn()
+        except Exception:
+            self.breaker.trip()
+            raise
 
     async def get(self, key: str) -> str | None:
-        return await self.client.get(key)
+        return await self._guarded(lambda: self.client.get(key))
 
     async def set(self, key: str, value: str, ttl_s: int) -> None:
-        await self.client.set(key, value, ex=ttl_s)
+        await self._guarded(lambda: self.client.set(key, value, ex=ttl_s))
 
     async def ping(self) -> bool:
         try:
-            return bool(await self.client.ping())
+            ok = bool(await self.client.ping())
         except Exception:
             return False
+        if ok:
+            self.breaker.reset()
+        return ok
 
     async def close(self) -> None:
         await self.client.aclose()
@@ -112,7 +156,8 @@ class ResponseCache:
             raw = await self.backend.get(key)
         except Exception as exc:
             metrics.CACHE_REQUESTS.labels(result="error").inc()
-            log_event(logger, "cache read failed; treating as miss", logging.WARNING, error=type(exc).__name__)
+            if not isinstance(exc, CircuitOpenError):  # don't log every request while the circuit is open
+                log_event(logger, "cache read failed; treating as miss", logging.WARNING, error=type(exc).__name__)
             return None
         if raw is None:
             metrics.CACHE_REQUESTS.labels(result="miss").inc()
@@ -128,5 +173,6 @@ class ResponseCache:
             await self.backend.set(key, raw, self.ttl_s)
             return True
         except Exception as exc:
-            log_event(logger, "cache write failed", logging.WARNING, error=type(exc).__name__)
+            if not isinstance(exc, CircuitOpenError):
+                log_event(logger, "cache write failed", logging.WARNING, error=type(exc).__name__)
             return False

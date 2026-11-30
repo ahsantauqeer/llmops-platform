@@ -13,8 +13,9 @@ A small gateway that puts several LLM backends behind one API. It handles authen
 | M2: Model registry (providers/models in DB, aliases, enable/disable via API) | ✅ complete |
 | M3: Deterministic routing, timeouts, bounded retries, fallback | ✅ complete, failure tests |
 | M4: Request records (ID, status, latency, tokens, route reason) | ✅ complete |
-| M5: Metrics: Prometheus `/metrics`, built-in `/dashboard`, Grafana dashboard | ✅ built-in dashboard verified; Grafana config provided, **not run here (no Docker on the dev machine)** |
-| M6: Caching: exact-match, tenant-scoped, TTL, size cap, hit/miss metrics | ✅ memory backend verified; Redis backend implemented, **not run here** |
+| M5: Metrics: Prometheus `/metrics`, built-in `/dashboard`, Grafana dashboard | ✅ built-in dashboard and Grafana (via Docker) both verified with live data |
+| M6: Caching: exact-match, tenant-scoped, TTL, size cap, hit/miss metrics | ✅ memory and Redis backends verified; Redis outage handled with a circuit breaker |
+| PostgreSQL persistence | ✅ verified via Docker (SQLite remains the lightweight default) |
 | M7: Auth (hashed keys, scopes), rate limits, integration tests, benchmarks | ✅ complete |
 | M8: Second provider type (OpenAI-compatible: vLLM / Groq / OpenRouter …) | ✅ verified against Ollama's `/v1` endpoint **and hosted Groq** (GPT-OSS 120B); hosted → local failover tested live |
 | Load test at controlled concurrency | ✅ gateway (1/8/32 clients) and real models (1 vs 4 clients); found and fixed a SQLite bottleneck |
@@ -26,7 +27,7 @@ A small gateway that puts several LLM backends behind one API. It handles authen
 
 | Spec said | What was built | Why |
 |---|---|---|
-| PostgreSQL + Redis + Prometheus + Grafana via Docker Compose from the start | **SQLite + in-memory cache by default**, with PostgreSQL and Redis as one-line config switches. Compose file is optional. | Docker isn't installed on the dev machine, and the stack is heavy for 8 GB RAM. The platform must run with zero infrastructure. |
+| PostgreSQL + Redis + Prometheus + Grafana via Docker Compose from the start | **SQLite + in-memory cache by default**, with PostgreSQL and Redis as one-line config switches. Compose file is optional. | The platform must run with zero infrastructure on an 8 GB machine. The Docker stack was added and verified later as an option. |
 | Grafana as the only dashboard | Added a **built-in `/dashboard`** (no Docker needed) that reads the request records. Grafana stays optional. | You can see live metrics immediately. |
 | vLLM adapter | **Generic OpenAI-compatible adapter** | vLLM needs an NVIDIA GPU. The same adapter talks to vLLM, Groq, OpenRouter, LM Studio and OpenAI, so it covers vLLM later with no code change. |
 | A second provider | Ollama's **OpenAI-compatible `/v1` endpoint** used as provider #2 | Shows two adapter types on one machine without loading a second model. |
@@ -269,7 +270,7 @@ Defined in `app/routing/router.py`:
 - The cache key covers the resolved model and its options, the messages, every generation parameter, the API key (tenant), and a schema version.
 - A request is cached only if `temperature <= 0.3`, a `seed` is set, or `cache: true` is sent.
 - Answers produced by a fallback model are never cached under the primary's key.
-- If the cache fails, the request is treated as a miss.
+- If the cache fails, the request is treated as a miss. After a Redis failure, a circuit breaker skips Redis for 10 s, so an outage costs one ~1 s timeout instead of one per request.
 
 ## Managing models and providers
 
@@ -321,14 +322,14 @@ A GPU server running **vLLM** is added the same way, with `"type":"openai_compat
 .\.venv\Scripts\python -m pytest -q
 ```
 
-96 tests: 94 run by default, plus 2 live tests. GitHub Actions runs the default set on Python 3.12 and 3.13 for every push (`.github/workflows/tests.yml`). The default run needs no model, Docker or network, because it uses a fake Ollama and mock providers. Coverage:
+99 tests: 97 run by default, plus 2 live tests. GitHub Actions runs the default set on Python 3.12 and 3.13 for every push (`.github/workflows/tests.yml`). The default run needs no model, Docker or network, because it uses a fake Ollama and mock providers. Coverage:
 
 | Area | Tests |
 |---|---|
 | Unit | Alias resolution, priority, health cooldown, context limits, cache-key construction, cache eligibility, LRU/TTL, adapter payloads, response normalisation, HTTP error classification, rate limiter |
 | Integration | Full request path, request records, request-ID propagation, admin registry changes applied live, alias remapping |
 | Streaming | SSE chunk format, NDJSON/SSE parsers for both adapters, cache sharing, fallback before first token, plain HTTP errors when nothing streamed, first-token timeout, mid-stream failure event, malformed stream lines, concurrency slots released |
-| Failure | Unreachable backend (retry then fallback), unhealthy primary skipped, fallback disabled → 503, timeout → 504, malformed/5xx responses, cache outage, DB outage (readiness 503; inference continues if only record writes fail; auth fails closed) |
+| Failure | Unreachable backend (retry then fallback), unhealthy primary skipped, fallback disabled → 503, timeout → 504, malformed/5xx responses, cache outage, Redis circuit breaker (cache + rate limiter), DB outage (readiness 503; inference continues if only record writes fail; auth fails closed) |
 | Security | Missing/invalid/disabled keys, scope separation, hashed key storage, cross-tenant request lookup and cache isolation |
 
 Live tests against the real gateway and Ollama (gateway must be running):
@@ -433,23 +434,36 @@ What this shows:
 
 ## Optional: Docker stack (PostgreSQL, Redis, Prometheus, Grafana) (manual)
 
-This is **not tested on the dev machine** because Docker isn't installed there. The configuration is standard and the images are pinned.
+**Tested on the dev machine** (Docker Desktop 29.9.3, WSL 2 backend, 30 Nov 2026). All four containers together used about 115 MB of RAM.
 
-1. Install **Docker Desktop for Windows** (it uses WSL 2), then start it. On 8 GB RAM, open Docker Desktop → Settings → Resources and cap memory at about 2 GB, so Ollama keeps enough RAM.
-2. Start the containers:
-   ```powershell
-   docker compose up -d                       # all four
-   # or only dashboards:  docker compose up -d prometheus grafana
+1. Install **Docker Desktop**: `winget install -e --id Docker.DockerDesktop`. Accept the admin (UAC) prompt, then open Docker Desktop once and accept its terms.
+2. On 8 GB RAM, cap the WSL 2 VM so Ollama keeps enough memory. Create `%USERPROFILE%\.wslconfig` with:
+   ```ini
+   [wsl2]
+   memory=2GB
+   processors=2
+   swap=2GB
    ```
-3. To use **PostgreSQL**, set this in `.env`:
+   Then run `wsl --shutdown` (this also applies to any other WSL distros).
+3. Start the containers. Docker Desktop's CLI is at `C:\Program Files\Docker\Docker\resources\bin`; open a new terminal after installing so it's on your PATH.
+   ```powershell
+   docker compose up -d prometheus grafana    # dashboards only (works with the default SQLite + memory cache)
+   docker compose up -d                       # all four
+   ```
+4. To use **PostgreSQL**, set this in `.env`:
    `LLMOPS_DATABASE_URL=postgresql+asyncpg://llmops:llmops@127.0.0.1:5432/llmops`
-4. To use **Redis**, set `LLMOPS_REDIS_URL=redis://127.0.0.1:6379/0` in `.env`.
-5. Start the gateway with `.\run.bat --public` so the Prometheus container can reach it.
-   - If Windows Firewall asks, allow **Private networks only**.
-   - All endpoints still need API keys, but `/metrics` and `/health` become reachable from your LAN.
-6. Open Grafana at http://127.0.0.1:3000 (login `admin` / `admin`, then change the password) → Dashboards → LLMOps → **LLMOps Platform**. Prometheus is at http://127.0.0.1:9090. Under Status → Targets, the `llmops-gateway` target should show UP.
+5. To use **Redis** (shared cache and rate-limit counters), set `LLMOPS_REDIS_URL=redis://127.0.0.1:6379/0` in `.env`.
+6. Start the gateway normally with `.\run.bat`. Docker Desktop forwards `host.docker.internal` to services bound to `127.0.0.1`, so Prometheus can scrape the gateway without exposing it on your network. `run.bat --public` is only needed with other Docker setups.
+7. Open Grafana at http://127.0.0.1:3000 (login `admin` / `admin`, then change the password) → Dashboards → LLMOps → **LLMOps Platform**. Prometheus is at http://127.0.0.1:9090. Under Status → Targets, the `llmops-gateway` target should show **UP**.
 
-Switching to Postgres starts from an empty database, so it is re-seeded from `config/models.yaml`.
+What was verified:
+- Prometheus scraped the gateway, and Grafana's provisioned dashboard queried live data (request counts, TTFT per model, provider health).
+- A gateway on PostgreSQL + Redis: schema created and seeded; Redis cache hits; rate-limit counters in Redis (the 6th request returned 429); streaming; request records in PostgreSQL.
+- **Live Redis outage:** stopping the Redis container mid-run left requests succeeding.
+  - At first each request took about 6 s, waiting on three Redis timeouts.
+  - A circuit breaker (`app/services/cache.py`) fixed that. After the first failure, Redis is skipped for 10 s and the in-memory fallback is used, so only one request pays a 1 s timeout and the rest take about 20 ms. Recovery is automatic.
+
+Switching to Postgres starts from an empty database, so it is re-seeded from `config/models.yaml`. Re-enable Groq and re-create client keys afterwards.
 
 ---
 
@@ -479,13 +493,14 @@ Switching to Postgres starts from an empty database, so it is re-seeded from `co
   - concurrent requests to the same Ollama provider queue, one generation at a time;
   - **both local models loaded at once, plus other apps, can exhaust RAM.** During testing, free memory dropped to 0.3 GB, Windows paged the 4B model to disk, and generation slowed past the 180 s timeout. The gateway handled it as designed: it stayed up, marked the provider unhealthy, and fell back. To avoid this, close heavy apps, or set the Windows environment variable `OLLAMA_MAX_LOADED_MODELS=1`. That trades memory safety for a ~35 s reload whenever you alternate between aliases.
 - SQLite is fine for one gateway process (WAL mode, ~100+ req/s). Use PostgreSQL for several processes.
-- The Docker/Grafana/Postgres/Redis path is provided but was not executed on the development machine.
+- The Docker stack was verified with one gateway process. Running several gateway processes against shared PostgreSQL and Redis is supported by the design, but it hasn't been load-tested.
 
 ## Resume wording (only what's implemented and measured)
 
-> **LLMOps Platform: Multi-Provider LLM Gateway & Observability** (Python, FastAPI, SQLAlchemy, Prometheus, Ollama, Groq)
-> Built a centralised LLM gateway routing between local (Ollama) and hosted (Groq) models through one OpenAI-compatible API. It provides alias-based routing with health-aware failover, bounded retries and timeouts, SSE streaming with time-to-first-token telemetry, tenant-scoped response caching, hashed API-key auth, rate limiting, request telemetry, Prometheus metrics and an operations dashboard. Covered by 95 automated tests.
+> **LLMOps Platform: Multi-Provider LLM Gateway & Observability** (Python, FastAPI, SQLAlchemy, PostgreSQL, Redis, Prometheus, Grafana, Docker, Ollama, Groq)
+> Built a centralised LLM gateway routing between local (Ollama) and hosted (Groq) models through one OpenAI-compatible API. It provides alias-based routing with health-aware failover, bounded retries and timeouts, SSE streaming with time-to-first-token telemetry, tenant-scoped response caching, hashed API-key auth, rate limiting, request telemetry, Prometheus metrics and an operations dashboard. Covered by 97 automated tests. Verified on SQLite and on PostgreSQL + Redis (Docker), with Grafana dashboards.
 > - Load testing exposed a SQLite write-lock bottleneck (p99 5.6 s at 8 clients); enabling WAL mode tripled throughput to ~100–125 req/s and cut p99 latency about 10x.
+> - Fault injection (stopping Redis mid-run) showed each request waiting ~6 s on timeouts; adding a shared circuit breaker reduced outage-time latency to ~20 ms with automatic recovery.
 > - Built a deterministic 12-item quality evaluation across three model tiers (1.5B local: 8/12, 4B local: 10/12, 120B hosted: 12/12) to justify routing aliases.
 > - Measured 0.35 s median time-to-first-token on the 1.5B model, and caching cut repeated-request latency from 4.8 s to 30 ms.
 
