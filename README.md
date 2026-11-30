@@ -2,7 +2,7 @@
 
 A small gateway that puts several LLM backends behind one API. It handles authentication, alias-based routing, failover, caching, request records and metrics. Clients call one OpenAI-style endpoint and ask for an alias such as `fast`. The platform decides which backend serves the request and records what happened.
 
-> Status: working development build, tested locally on Windows 11 with an 8 GB laptop CPU and Ollama `qwen3.5:4b`.
+> Status: working development build, tested locally on Windows 11 with an 8 GB laptop CPU and Ollama (`qwen2.5:1.5b`, `qwen3.5:4b`).
 > It is not a hardened public service (see [Limitations](#limitations)).
 
 ## Feature status
@@ -90,14 +90,25 @@ docker-compose.yml       optional Postgres/Redis/Prometheus/Grafana
 | A small model | `ollama list` | This project's config uses `qwen3.5:4b` |
 | Docker Desktop | optional | Only for Postgres, Redis, Prometheus or Grafana |
 
-### 1. Get the model (one-time, manual)
+### 1. Get the models (one-time, manual)
 
 ```powershell
-ollama pull qwen3.5:4b
+ollama pull qwen2.5:1.5b                     # ~1 GB: primary for alias "fast"
+ollama pull qwen3.5:4b                       # ~3.3 GB: "general"/"analysis", and fallback for "fast"
 ollama run qwen3.5:4b "hi" --think=false     # first run loads it into RAM (~35 s on this machine)
 ```
 
-If you use a different model, change `provider_model` in `config/models.yaml` **before the first start**, or use `PATCH /admin/models/{id}` afterwards.
+Alias mapping:
+
+| Alias | Primary | Fallback |
+|---|---|---|
+| `fast` | `qwen2.5:1.5b` (native Ollama API) | `qwen3.5:4b` |
+| `general` | `qwen3.5:4b` (OpenAI-compatible API) | `qwen3.5:4b` (native API) |
+| `analysis` | Groq (if enabled) | `qwen3.5:4b` |
+
+Both local models fit in 8 GB together (about 4.3 GB), leaving roughly 1 GB free. If memory runs short, Ollama unloads one, and the next request to it pays a ~35–40 s reload.
+
+If you use different models, change `provider_model` in `config/models.yaml` **before the first start**, or use the admin API afterwards (see [Managing models](#managing-models-and-providers)).
 
 ### 2. Create the virtual environment (one-time)
 
@@ -275,13 +286,26 @@ To reset everything to the YAML seed, stop the gateway, delete `data\llmops.db`,
 
 ### Optional: add a free hosted provider (Groq) (manual)
 
-1. Create a key at https://console.groq.com, then **add `GROQ_API_KEY=...` to `.env`**. This file is local only.
-2. Check that the model name in `config/models.yaml` (`llama-3.3-70b-versatile`) is still listed in Groq's docs. Fix it with `PATCH /admin/models/groq-llama-analysis` if it isn't.
-3. Restart the gateway, then enable the provider:
+1. Create a key at https://console.groq.com (API Keys → Create). It starts with `gsk_`.
+2. In `.env`, put it on its own line **with no `#` in front**, and **save the file**:
+   ```
+   GROQ_API_KEY=gsk_your_key_here
+   ```
+   The gateway reads provider keys from `.env` itself, so you don't need to export them in your shell. The file is git-ignored.
+3. List the model names your key can use, and check that `llama-3.3-70b-versatile` (the seed default) is among them:
+   ```powershell
+   $GK = (Select-String -Path .env -Pattern '^GROQ_API_KEY=(.*)').Matches[0].Groups[1].Value
+   (Invoke-RestMethod https://api.groq.com/openai/v1/models -Headers @{Authorization="Bearer $GK"}).data.id
+   ```
+   If it isn't listed, choose another name from that list and set it:
+   ```powershell
+   Invoke-RestMethod http://127.0.0.1:8100/admin/models/groq-llama-analysis -Method Patch -Headers $H -ContentType "application/json" -Body '{"provider_model":"<name-from-the-list>"}'
+   ```
+4. Enable the provider. This also re-reads `.env`, so no restart is needed:
    ```powershell
    Invoke-RestMethod http://127.0.0.1:8100/admin/providers -Method Post -Headers $H -ContentType "application/json" -Body '{"id":"groq","name":"Groq","type":"openai_compatible","base_url":"https://api.groq.com/openai/v1","api_key_env":"GROQ_API_KEY","max_concurrency":4,"enabled":true}'
    ```
-4. The `analysis` alias now goes to Groq first and falls back to the local model if Groq fails.
+5. The `analysis` alias now goes to Groq first and falls back to the local model if Groq fails. To test the fallback, temporarily break the key and watch `fallback_used: true` appear.
 
 Prompts sent to a hosted provider leave your machine. Only do this with data you're comfortable sharing.
 
@@ -295,7 +319,7 @@ A GPU server running **vLLM** is added the same way, with `"type":"openai_compat
 .\.venv\Scripts\python -m pytest -q
 ```
 
-94 tests: 92 run by default, plus 2 live tests. The default run needs no model, Docker or network, because it uses a fake Ollama and mock providers. Coverage:
+96 tests: 94 run by default, plus 2 live tests. GitHub Actions runs the default set on Python 3.12 and 3.13 for every push (`.github/workflows/tests.yml`). The default run needs no model, Docker or network, because it uses a fake Ollama and mock providers. Coverage:
 
 | Area | Tests |
 |---|---|
@@ -329,23 +353,25 @@ The script follows the spec's protocol:
 
 Results are saved to `benchmarks/results/<timestamp>.md` and `.json`.
 
-**Measured on the development machine** (30 Nov 2026):
+**Measured on the development machine** (30 Nov 2026, `benchmarks/results/20261130-192027.md`):
 - Hardware: Windows 11, Intel CPU with 4 logical cores, 7.7 GB RAM, no GPU.
-- Model: `qwen3.5:4b` (Q4_K_M, 4.2B parameters) on Ollama 0.40.18, thinking off.
-- Settings: 2 runs × 4 prompts, concurrency 1, `max_tokens` 64, temperature 0, cache off.
+- Runtime: Ollama 0.40.18, both models Q4_K_M, thinking off.
+- Settings: 3 runs × 4 prompt categories (12 requests per alias), warm-up 1, concurrency 1, `max_tokens` 96, temperature 0, streaming on, cache off.
 
-| alias | mode | requests | errors | p50 ms | p95 ms | TTFT p50 ms | TTFT p95 ms | e2e tokens/s |
-|---|---|---|---|---|---|---|---|---|
-| echo (mock: gateway overhead) | non-streaming | 8 | 0 | 18.1 | 20.1 | n/a | n/a | n/a |
-| fast (qwen3.5:4b, CPU) | non-streaming | 8 | 0 | 10,990 | 13,485 | n/a | n/a | 5.0 |
-| echo (mock) | streaming | 8 | 0 | 21.5 | 43.0 | 9.3 | 11.6 | n/a |
-| fast (qwen3.5:4b, CPU) | streaming | 8 | 0 | 14,699 | 18,398 | 2,137 | 4,647 | 3.95 |
+| alias → model | p50 ms | p95 ms | TTFT p50 ms | TTFT p95 ms | e2e tokens/s |
+|---|---|---|---|---|---|
+| echo → mock (gateway overhead) | 23.5 | 27.7 | 8.4 | 15.1 | n/a |
+| fast → qwen2.5:1.5b | 4,805 | 6,988 | **352** | 1,116 | **13.8** |
+| general → qwen3.5:4b (OpenAI-compatible adapter) | 14,555 | 30,061 | **785** | 12,224 | 4.8 |
 
-With streaming, the first words of a real answer arrive after about **2 s instead of about 15 s**. The streaming run was done while a model download was competing for the machine, which explains its lower tokens/s.
+What the numbers show:
+- **The small model is about 3x faster** than the 4B (13.8 vs 4.8 tokens/s), and the first word appears after about 0.35 s. That's the reason `fast` routes to it.
+- **Streaming hides most of the wait.** With `general`, the first words arrive after 0.8 s (median), while the whole answer takes about 15 s.
+- The high `general` p95 values come from model reloads when Ollama swapped the two models in RAM. That's expected on 8 GB.
 
-In the demo run, a cache hit for the same request took **0.5 ms instead of 10.9 s**.
+**Cache on vs off** (`fast`, same 12 requests, `--cache on`): 8 of 12 were cache hits (the first time each prompt was asked was always a miss). Median latency fell from **4,805 ms to 30 ms**, and throughput rose from 0.23 to 0.57 requests/s. Server-side, a cache hit takes under 1 ms; the rest is HTTP overhead on Windows.
 
-These figures are small samples from a single run. Re-run with more `--runs` before quoting them. Output quality is **not** measured by this script; judge it separately with a small rubric.
+These are small samples (12 requests per alias). Re-run with more `--runs` before quoting them. Output quality is **not** measured by this script; judge it separately with a small rubric.
 
 ---
 
@@ -392,14 +418,14 @@ Switching to Postgres starts from an empty database, so it is re-seeded from `co
 - The rate limiter and health state live in process memory, except the rate limiter when Redis is on. Running several gateway processes would need Redis for consistent limits.
 - Schema is created from ORM models with no Alembic migrations. A small additive column upgrade runs at startup, which is enough for adding nullable columns.
 - On 8 GB RAM with CPU inference:
-  - expect about 5 tokens/s;
-  - the first request after about 5 idle minutes reloads the model, which takes ~35 s;
-  - concurrent requests queue, one generation at a time.
+  - expect about 14 tokens/s (1.5B) or about 5 tokens/s (4B);
+  - the first request after about 5 idle minutes, or after Ollama swaps models, reloads the model (~35–40 s for the 4B);
+  - concurrent requests to the same Ollama provider queue, one generation at a time.
 - The Docker/Grafana/Postgres/Redis path is provided but was not executed on the development machine.
 
 ## Resume wording (only what's implemented and measured)
 
 > **LLMOps Platform: Multi-Provider LLM Gateway & Observability** (Python, FastAPI, SQLAlchemy, Prometheus, Ollama)
-> Built a centralised LLM gateway with provider abstraction (native Ollama and OpenAI-compatible adapters), alias-based deterministic routing with health-aware failover, bounded retries and timeouts, tenant-scoped response caching, OpenAI-compatible SSE streaming with time-to-first-token telemetry, hashed API-key auth with scopes, per-key rate limiting, persistent request telemetry, Prometheus metrics and an operations dashboard. Covered by 92 automated unit, integration, failure and security tests. Measured ~18 ms median gateway overhead, and cache hits reduce repeat-request latency from ~11 s to <1 ms on CPU-only hardware (4.2B Q4 model); streaming cuts time-to-first-token to ~2 s versus ~15 s for a full answer.
+> Built a centralised LLM gateway with provider abstraction (native Ollama and OpenAI-compatible adapters), alias-based deterministic routing with health-aware failover, bounded retries and timeouts, tenant-scoped response caching, OpenAI-compatible SSE streaming with time-to-first-token telemetry, hashed API-key auth with scopes, per-key rate limiting, persistent request telemetry, Prometheus metrics and an operations dashboard. Covered by 94 automated unit, integration, failure and security tests. On CPU-only hardware, measured ~24 ms median gateway overhead. Routing short requests to a 1.5B model gave 352 ms median time-to-first-token (2.9x the 4B model's throughput). Response caching cut median latency from 4.8 s to 30 ms on a repeated workload.
 
 Re-measure with more runs before using numbers.
