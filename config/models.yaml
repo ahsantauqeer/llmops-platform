@@ -1,0 +1,137 @@
+# Seed registry: loaded ONLY when the database has no providers yet.
+# After first start, manage providers/models through the /admin API
+# (or delete data/llmops.db to re-seed from this file).
+#
+# Aliases are what clients ask for. Several models can share an alias; the
+# highest priority enabled+healthy one is used and the rest are fallbacks.
+
+providers:
+  - id: ollama-local
+    name: Ollama (native API)
+    type: ollama
+    base_url: http://localhost:11434
+    max_concurrency: 1          # 8 GB RAM, CPU inference: one generation at a time; others queue
+
+  - id: ollama-openai
+    name: Ollama (OpenAI-compatible API)
+    type: openai_compatible     # same adapter you would use for vLLM / Groq / OpenRouter
+    base_url: http://localhost:11434/v1
+    max_concurrency: 1
+
+  - id: groq
+    name: Groq (hosted, optional)
+    type: openai_compatible
+    base_url: https://api.groq.com/openai/v1
+    api_key_env: GROQ_API_KEY   # name of the env var, never the key itself
+    max_concurrency: 4
+    enabled: false              # enable after setting GROQ_API_KEY (see README)
+
+  - id: mock
+    name: In-process mock
+    type: mock
+    max_concurrency: 16
+
+  - id: dead-backend
+    name: Deliberately unreachable backend (fault-injection demo)
+    type: ollama
+    base_url: http://127.0.0.1:59999
+    max_concurrency: 1
+
+models:
+  # fast: small 1.5B model (~1 GB RAM, ~3x faster); the 4B model is its fallback.
+  # Both fit in 8 GB together (~4.3 GB), leaving roughly 1 GB free.
+  - id: qwen25-1.5b-fast
+    display_name: Qwen 2.5 1.5B (Q4_K_M) via Ollama
+    alias: fast
+    provider_id: ollama-local
+    provider_model: "qwen2.5:1.5b"
+    priority: 20
+    timeout_s: 120
+    max_retries: 1
+    context_limit: 4096
+    tags: [local, cpu, small]
+  - id: qwen-local-fast
+    display_name: Qwen 3.5 4B (fallback for fast)
+    alias: fast
+    provider_id: ollama-local
+    provider_model: "qwen3.5:4b"
+    priority: 5
+    timeout_s: 180              # covers a ~35 s cold model load on this machine
+    max_retries: 1
+    context_limit: 4096
+    tags: [local, cpu]
+    options: {think: false}
+
+  # general: same weights served through the OpenAI-compatible adapter.
+  # Demonstrates a second provider type without needing more RAM.
+  - id: qwen-openai-general
+    display_name: Qwen 3.5 4B via OpenAI-compatible API
+    alias: general
+    provider_id: ollama-openai
+    provider_model: "qwen3.5:4b"
+    priority: 10
+    timeout_s: 180
+    max_retries: 1
+    context_limit: 4096
+    tags: [local, openai-compatible]
+    options: {reasoning_effort: none}
+  - id: qwen-native-general-fallback
+    display_name: Qwen 3.5 4B via native API (fallback)
+    alias: general
+    provider_id: ollama-local
+    provider_model: "qwen3.5:4b"
+    priority: 1
+    timeout_s: 180
+    max_retries: 0
+    context_limit: 4096
+    options: {think: false}
+
+  # analysis: hosted model first (when enabled), local model as fallback.
+  - id: groq-llama-analysis
+    display_name: Llama 3.3 70B on Groq
+    alias: analysis
+    provider_id: groq
+    provider_model: llama-3.3-70b-versatile
+    priority: 10
+    timeout_s: 60
+    max_retries: 2
+    context_limit: 32768
+    tags: [hosted]
+  - id: qwen-local-analysis
+    display_name: Qwen 3.5 4B (local fallback for analysis)
+    alias: analysis
+    provider_id: ollama-local
+    provider_model: "qwen3.5:4b"
+    priority: 1
+    timeout_s: 300
+    max_retries: 0
+    context_limit: 4096
+    options: {think: false}
+
+  # echo: zero-cost mock, useful for measuring gateway overhead and for demos
+  - id: mock-echo
+    alias: echo
+    provider_id: mock
+    provider_model: echo
+    priority: 10
+    timeout_s: 10
+    max_retries: 0
+    tags: [test]
+
+  # failover-demo: primary is unreachable -> platform falls back to the mock
+  - id: dead-primary
+    alias: failover-demo
+    provider_id: dead-backend
+    provider_model: "qwen3.5:4b"
+    priority: 10
+    timeout_s: 10
+    max_retries: 1
+    tags: [test]
+  - id: mock-secondary
+    alias: failover-demo
+    provider_id: mock
+    provider_model: echo
+    priority: 1
+    timeout_s: 10
+    max_retries: 0
+    tags: [test]

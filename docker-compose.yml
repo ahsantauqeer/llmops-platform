@@ -1,0 +1,51 @@
+# Optional infrastructure (requires Docker Desktop). The gateway and Ollama run
+# natively on the host; these containers add PostgreSQL, Redis, Prometheus, Grafana.
+#
+#   docker compose up -d                      # everything
+#   docker compose up -d prometheus grafana   # dashboards only (keep SQLite + memory cache)
+#
+# Image versions are pinned. Memory limits keep the stack small on an 8 GB machine.
+services:
+  postgres:
+    image: postgres:16.4-alpine
+    environment:
+      POSTGRES_USER: llmops
+      POSTGRES_PASSWORD: llmops        # local development only
+      POSTGRES_DB: llmops
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U llmops"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    ports: ["127.0.0.1:6379:6379"]
+    mem_limit: 96m
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["127.0.0.1:9090:9090"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    mem_limit: 256m
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin   # change on first login
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on: [prometheus]
+    mem_limit: 256m
+
+volumes:
+  pgdata:

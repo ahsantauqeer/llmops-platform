@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLMOps Dashboard</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1b2430; --muted: #5d6b7a; --border: #dde3ea;
+    --ok: #1f8a4c; --bad: #c0392b; --warn: #b7791f; --accent: #2b5d9b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #11161c; --panel: #1a2129; --text: #e4e9ef; --muted: #93a1b0; --border: #2c3642;
+            --ok: #4cc47f; --bad: #f06b5d; --warn: #e3a84a; --accent: #7aa7e0; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+           padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  h1 { font-size: 17px; margin: 0; }
+  h2 { font-size: 14px; margin: 0 0 10px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  main { padding: 18px 20px; max-width: 1200px; margin: 0 auto; display: grid; gap: 18px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input, select, button { font: inherit; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px;
+                          background: var(--bg); color: var(--text); }
+  button { cursor: pointer; background: var(--accent); color: #fff; border-color: var(--accent); }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+  .tile, .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  .tile .label { color: var(--muted); font-size: 12px; }
+  .tile .value { font-size: 26px; font-weight: 650; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  td.num, th.num { text-align: right; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+  .pill.ok { background: color-mix(in srgb, var(--ok) 15%, transparent); }
+  .pill.bad { background: color-mix(in srgb, var(--bad) 15%, transparent); }
+  #msg { color: var(--bad); }
+  .muted { color: var(--muted); }
+  .reason { white-space: normal; min-width: 260px; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>LLMOps Platform</h1>
+  <div class="controls">
+    <input id="key" type="password" placeholder="Admin API key" size="28" autocomplete="off">
+    <select id="win">
+      <option value="15">Last 15 min</option>
+      <option value="60" selected>Last hour</option>
+      <option value="1440">Last 24 h</option>
+      <option value="10080">Last 7 days</option>
+    </select>
+    <button id="go">Load</button>
+    <span id="msg"></span>
+  </div>
+</header>
+<main>
+  <section class="tiles">
+    <div class="tile"><div class="label">Requests</div><div class="value" id="t-total">–</div></div>
+    <div class="tile"><div class="label">Error rate</div><div class="value" id="t-err">–</div></div>
+    <div class="tile"><div class="label">Cache hit ratio</div><div class="value" id="t-cache">–</div></div>
+    <div class="tile"><div class="label">Fallbacks used</div><div class="value" id="t-fb">–</div></div>
+    <div class="tile"><div class="label">Streamed requests</div><div class="value" id="t-stream">–</div></div>
+  </section>
+  <section class="panel">
+    <h2>Providers</h2>
+    <div class="table-wrap"><table id="providers"><thead><tr><th>Provider</th><th>Type</th><th>Status</th><th>Last error</th></tr></thead><tbody></tbody></table></div>
+  </section>
+  <section class="panel">
+    <h2>Latency &amp; usage by model <span class="muted" style="text-transform:none;font-weight:400">(latency excludes cache hits and errors)</span></h2>
+    <div class="table-wrap"><table id="models"><thead><tr>
+      <th>Model</th><th>Provider</th><th class="num">Requests</th><th class="num">Error rate</th>
+      <th class="num">P50 ms</th><th class="num">P95 ms</th><th class="num">P99 ms</th>
+      <th class="num">TTFT P50 ms</th><th class="num">TTFT P95 ms</th>
+      <th class="num">Prompt tok</th><th class="num">Output tok</th></tr></thead><tbody></tbody></table></div>
+  </section>
+  <section class="panel">
+    <h2>Recent requests</h2>
+    <div class="table-wrap"><table id="recent"><thead><tr>
+      <th>Time</th><th>Alias</th><th>Model</th><th>Status</th><th class="num">Latency ms</th><th class="num">TTFT ms</th><th>Stream</th>
+      <th>Cache</th><th>Fallback</th><th>Error</th><th>Route reason</th></tr></thead><tbody></tbody></table></div>
+  </section>
+  <p class="muted">Data comes from this gateway's request records (<code>/admin/stats</code>, <code>/admin/requests</code>). Raw Prometheus metrics: <a href="/metrics">/metrics</a>. Auto-refreshes every 10 s.</p>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]));
+const pct = (v) => (v * 100).toFixed(1) + "%";
+const num = (v) => v == null ? "–" : Number(v).toLocaleString();
+
+try { $("key").value = sessionStorage.getItem("llmops_admin_key") || ""; } catch (_) {}
+
+async function api(path) {
+  const r = await fetch(path, { headers: { Authorization: "Bearer " + $("key").value.trim() } });
+  if (!r.ok) {
+    let m = r.status + "";
+    try { m = (await r.json()).error.message; } catch (_) {}
+    throw new Error(m);
+  }
+  return r.json();
+}
+
+async function load() {
+  $("msg").textContent = "";
+  try { sessionStorage.setItem("llmops_admin_key", $("key").value.trim()); } catch (_) {}
+  try {
+    const [s, recent] = await Promise.all([api("/admin/stats?window_minutes=" + $("win").value), api("/admin/requests?limit=30")]);
+    $("t-total").textContent = num(s.total_requests);
+    $("t-err").textContent = pct(s.error_rate);
+    $("t-err").className = "value " + (s.error_rate > 0.05 ? "bad" : "");
+    $("t-cache").textContent = pct(s.cache_hit_ratio);
+    $("t-fb").textContent = num(s.fallbacks);
+    $("t-stream").textContent = num(s.streamed_requests);
+
+    $("providers").tBodies[0].innerHTML = Object.entries(s.providers).map(([id, p]) =>
+      `<tr><td>${esc(id)}</td><td>${esc(p.type)}</td>
+       <td><span class="pill ${p.healthy ? "ok" : "bad"}">${p.healthy ? "healthy" : "unhealthy"}</span></td>
+       <td class="muted">${esc(p.last_error || "")}</td></tr>`).join("");
+
+    $("models").tBodies[0].innerHTML = s.models.length ? s.models.map(m =>
+      `<tr><td>${esc(m.model_id)}</td><td>${esc(m.provider || "")}</td><td class="num">${num(m.requests)}</td>
+       <td class="num ${m.error_rate > 0.05 ? "bad" : ""}">${pct(m.error_rate)}</td>
+       <td class="num">${num(m.p50_ms)}</td><td class="num">${num(m.p95_ms)}</td><td class="num">${num(m.p99_ms)}</td>
+       <td class="num">${num(m.ttft_p50_ms)}</td><td class="num">${num(m.ttft_p95_ms)}</td>
+       <td class="num">${num(m.prompt_tokens)}</td><td class="num">${num(m.completion_tokens)}</td></tr>`).join("")
+      : `<tr><td colspan="11" class="muted">No requests in this window yet.</td></tr>`;
+
+    $("recent").tBodies[0].innerHTML = recent.map(r =>
+      `<tr><td>${esc(new Date(r.created_at).toLocaleTimeString())}</td><td>${esc(r.resolved_alias || r.requested_alias || "")}</td>
+       <td>${esc(r.model_id || "")}</td>
+       <td><span class="pill ${r.status === "success" ? "ok" : (r.status === "cancelled" ? "" : "bad")}">${esc(r.http_status)}</span></td>
+       <td class="num">${num(Math.round(r.latency_ms))}</td><td class="num">${r.ttft_ms == null ? "" : num(Math.round(r.ttft_ms))}</td>
+       <td>${r.streamed ? "yes" : ""}</td><td>${r.cache_hit ? "hit" : ""}</td>
+       <td>${r.fallback_used ? "yes" : ""}</td><td class="bad">${esc(r.error_code || "")}</td>
+       <td class="reason">${esc(r.route_reason || "")}</td></tr>`).join("");
+  } catch (e) {
+    $("msg").textContent = "Error: " + e.message;
+  }
+}
+$("go").addEventListener("click", load);
+$("win").addEventListener("change", load);
+if ($("key").value) load();
+setInterval(() => { if ($("key").value) load(); }, 10000);
+</script>
+</body>
+</html>
