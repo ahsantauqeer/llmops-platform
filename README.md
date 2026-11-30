@@ -1,5 +1,7 @@
 # LLMOps Platform
 
+[![tests](https://github.com/ahsantauqeer/llmops-platform/actions/workflows/tests.yml/badge.svg)](https://github.com/ahsantauqeer/llmops-platform/actions/workflows/tests.yml)
+
 A small gateway that puts several LLM backends behind one API. It handles authentication, alias-based routing, failover, caching, request records and metrics. Clients call one OpenAI-style endpoint and ask for an alias such as `fast`. The platform decides which backend serves the request and records what happened.
 
 > Status: working development build, tested locally on Windows 11 with an 8 GB laptop CPU and Ollama (`qwen2.5:1.5b`, `qwen3.5:4b`), plus Groq (`gpt-oss-120b`).
@@ -530,7 +532,7 @@ Switching to Postgres starts from an empty database, so it is re-seeded from `co
 ## Resume wording (only what's implemented and measured)
 
 > **LLMOps Platform: Multi-Provider LLM Gateway & Observability** (Python, FastAPI, SQLAlchemy, PostgreSQL, Redis, Prometheus, Grafana, Docker, Ollama, Groq)
-> Built a centralised LLM gateway routing between local (Ollama) and hosted (Groq) models through one OpenAI-compatible API. It provides alias-based routing with health-aware failover, bounded retries and timeouts, SSE streaming with time-to-first-token telemetry, tenant-scoped response caching, hashed API-key auth, rate limiting, request telemetry, Prometheus metrics and an operations dashboard. Covered by 97 automated tests. Verified on SQLite and on PostgreSQL + Redis (Docker), with Grafana dashboards.
+> Built a centralised LLM gateway routing between local (Ollama) and hosted (Groq) models through one OpenAI-compatible API. It provides alias-based routing with health-aware failover, bounded retries and timeouts, SSE streaming with time-to-first-token telemetry, tenant-scoped response caching, hashed API-key auth, rate limiting, request telemetry, Prometheus metrics and an operations dashboard. Covered by 97 automated tests running in GitHub Actions CI. Verified on SQLite and on PostgreSQL + Redis (Docker), with Grafana dashboards.
 > - Load testing exposed a SQLite write-lock bottleneck (p99 5.6 s at 8 clients); enabling WAL mode tripled throughput to ~100–125 req/s and cut p99 latency about 10x.
 > - Fault injection (stopping Redis mid-run) showed each request waiting ~6 s on timeouts; adding a shared circuit breaker reduced outage-time latency to ~20 ms with automatic recovery.
 > - Built a deterministic 12-item quality evaluation across three model tiers (1.5B local: 8/12, 4B local: 10/12, 120B hosted: 12/12) to justify routing aliases.
