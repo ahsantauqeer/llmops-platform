@@ -67,6 +67,8 @@ class Container:
 
     async def reload_registry(self) -> None:
         await self.registry.load(self.db)
+        for pid in self.registry.changed_providers:  # new URL/key: old failures no longer apply
+            self.health.reset(pid)
 
     async def stop(self) -> None:
         if self._health_task:

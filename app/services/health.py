@@ -51,6 +51,13 @@ class HealthTracker:
         s.last_error = None
         metrics.PROVIDER_HEALTH.labels(provider=pid).set(1)
 
+    def reset(self, pid: str) -> None:
+        """Forget past failures, e.g. after the provider's URL or credential was changed."""
+        if pid in self.states:
+            self.states.pop(pid)
+            metrics.PROVIDER_HEALTH.labels(provider=pid).set(1)
+            log_event(logger, "provider health reset after config change", provider=pid)
+
     def snapshot(self) -> dict[str, dict]:
         return {
             pid: {"healthy": s.healthy, "last_error": s.last_error}

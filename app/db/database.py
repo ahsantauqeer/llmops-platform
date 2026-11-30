@@ -1,7 +1,7 @@
 """Async engine/session management."""
 import os
 
-from sqlalchemy import inspect, text
+from sqlalchemy import event, inspect, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from app.db.models import Base
@@ -29,6 +29,21 @@ def _add_missing_columns(sync_conn) -> None:
                 sync_conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
 
 
+def _sqlite_pragmas(dbapi_conn, _record) -> None:
+    """Make SQLite usable under concurrent requests.
+
+    Found by load testing: with the default rollback journal, concurrent request
+    records serialised on the write lock (p99 ~5.6 s = SQLite's busy timeout at 8
+    concurrent clients). WAL lets readers proceed during writes and makes commits
+    cheap; synchronous=NORMAL is the recommended durability level for WAL.
+    """
+    cur = dbapi_conn.cursor()
+    cur.execute("PRAGMA journal_mode=WAL")
+    cur.execute("PRAGMA synchronous=NORMAL")
+    cur.execute("PRAGMA busy_timeout=5000")
+    cur.close()
+
+
 class Database:
     def __init__(self, url: str):
         if url.startswith("sqlite"):
@@ -38,6 +53,8 @@ class Database:
                 os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self.url = url
         self.engine: AsyncEngine = create_async_engine(url, pool_pre_ping=True)
+        if url.startswith("sqlite"):
+            event.listen(self.engine.sync_engine, "connect", _sqlite_pragmas)
         self.sessionmaker = async_sessionmaker(self.engine, expire_on_commit=False, class_=AsyncSession)
 
     async def create_all(self) -> None:

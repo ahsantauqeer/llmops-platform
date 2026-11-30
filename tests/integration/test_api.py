@@ -272,3 +272,19 @@ def test_db_outage_fails_readiness_and_auth_closed(client, admin_headers, monkey
     r = chat(client, admin_headers, model="echo")
     assert r.status_code == 503 and r.json()["error"]["code"] == "auth_unavailable"
     assert client.get("/health").status_code == 200  # process itself is still alive
+
+
+def test_provider_config_change_resets_health(client, admin_headers):
+    c = client.app.state.container
+    c.health.mark_failure("fake-ollama", "connection")
+    assert not c.health.is_healthy("fake-ollama")
+    # Changing the provider's URL (or key) creates a new adapter -> past failures are forgotten.
+    r = client.post("/admin/providers", headers=admin_headers, json={
+        "id": "fake-ollama", "name": "Fake Ollama", "type": "ollama", "base_url": "http://fake-ollama:11434",
+        "max_concurrency": 2})
+    assert r.status_code == 200
+    assert c.health.is_healthy("fake-ollama")
+    # An unrelated change (e.g. a model patch) does not reset other providers' health.
+    c.health.mark_failure("mock-broken", "connection")
+    client.patch("/admin/models/echo", json={"priority": 2}, headers=admin_headers)
+    assert not c.health.is_healthy("mock-broken")

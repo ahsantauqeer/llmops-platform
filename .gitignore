@@ -6,3 +6,4 @@ __pycache__/
 data/
 *.db
 benchmarks/results/*.json
+benchmarks/quality/*.json

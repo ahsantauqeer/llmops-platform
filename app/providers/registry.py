@@ -62,6 +62,7 @@ class Registry:
         self.semaphores: dict[str, asyncio.Semaphore] = {}
         self._sem_sizes: dict[str, int] = {}
         self.version = 0
+        self.changed_providers: set[str] = set()  # adapters rebuilt by the last apply()
 
     async def load(self, db: Database) -> None:
         async with db.sessionmaker() as session:
@@ -88,6 +89,7 @@ class Registry:
 
     def apply(self, providers: list[ProviderConfig], models: list[ModelConfig]) -> None:
         new_adapters: dict[str, ProviderAdapter] = {}
+        changed: set[str] = set()
         for p in providers:
             cls = ADAPTERS.get(p.type)
             if cls is None:
@@ -102,12 +104,14 @@ class Registry:
                 new_adapters[p.id] = old  # keep state (e.g. mock call counters)
             else:
                 new_adapters[p.id] = cls(p.id, p.base_url, self.client, api_key=api_key)
+                changed.add(p.id)
             if self._sem_sizes.get(p.id) != p.max_concurrency:
                 self.semaphores[p.id] = asyncio.Semaphore(p.max_concurrency)
                 self._sem_sizes[p.id] = p.max_concurrency
         self.providers = {p.id: p for p in providers}
         self.models = {m.id: m for m in models}
         self.adapters = new_adapters
+        self.changed_providers = changed
         self.version += 1
 
     def all_aliases(self) -> set[str]:

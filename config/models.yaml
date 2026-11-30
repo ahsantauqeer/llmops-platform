@@ -87,16 +87,19 @@ models:
     options: {think: false}
 
   # analysis: hosted model first (when enabled), local model as fallback.
+  # Model names on hosted providers change over time: list yours with
+  # GET https://api.groq.com/openai/v1/models and PATCH this model if needed.
   - id: groq-llama-analysis
-    display_name: Llama 3.3 70B on Groq
+    display_name: GPT-OSS 120B on Groq
     alias: analysis
     provider_id: groq
-    provider_model: llama-3.3-70b-versatile
+    provider_model: openai/gpt-oss-120b
     priority: 10
     timeout_s: 60
     max_retries: 2
-    context_limit: 32768
+    context_limit: 131072
     tags: [hosted]
+    options: {reasoning_effort: low}   # reasoning model: keep it fast
   - id: qwen-local-analysis
     display_name: Qwen 3.5 4B (local fallback for analysis)
     alias: analysis

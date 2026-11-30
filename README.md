@@ -16,7 +16,9 @@ A small gateway that puts several LLM backends behind one API. It handles authen
 | M5: Metrics: Prometheus `/metrics`, built-in `/dashboard`, Grafana dashboard | ✅ built-in dashboard verified; Grafana config provided, **not run here (no Docker on the dev machine)** |
 | M6: Caching: exact-match, tenant-scoped, TTL, size cap, hit/miss metrics | ✅ memory backend verified; Redis backend implemented, **not run here** |
 | M7: Auth (hashed keys, scopes), rate limits, integration tests, benchmarks | ✅ complete |
-| M8: Second provider type (OpenAI-compatible: vLLM / Groq / OpenRouter …) | ✅ verified against Ollama's `/v1` endpoint; hosted Groq entry included but disabled |
+| M8: Second provider type (OpenAI-compatible: vLLM / Groq / OpenRouter …) | ✅ verified against Ollama's `/v1` endpoint **and hosted Groq** (GPT-OSS 120B); hosted → local failover tested live |
+| Load test at controlled concurrency | ✅ gateway (1/8/32 clients) and real models (1 vs 4 clients); found and fixed a SQLite bottleneck |
+| Answer-quality evaluation (deterministic, 12 items) | ✅ `scripts/quality_eval.py` across all three model tiers |
 | Streaming (SSE, OpenAI chunk format) with time-to-first-token metrics | ✅ complete, tested live on both adapters |
 | Semantic cache, quotas, Kubernetes | ⏳ future work |
 
@@ -292,7 +294,7 @@ To reset everything to the YAML seed, stop the gateway, delete `data\llmops.db`,
    GROQ_API_KEY=gsk_your_key_here
    ```
    The gateway reads provider keys from `.env` itself, so you don't need to export them in your shell. The file is git-ignored.
-3. List the model names your key can use, and check that `llama-3.3-70b-versatile` (the seed default) is among them:
+3. List the model names your key can use, and check that `openai/gpt-oss-120b` (the seed default; `llama-3.3-70b-versatile` was retired) is among them:
    ```powershell
    $GK = (Select-String -Path .env -Pattern '^GROQ_API_KEY=(.*)').Matches[0].Groups[1].Value
    (Invoke-RestMethod https://api.groq.com/openai/v1/models -Headers @{Authorization="Bearer $GK"}).data.id
@@ -371,7 +373,61 @@ What the numbers show:
 
 **Cache on vs off** (`fast`, same 12 requests, `--cache on`): 8 of 12 were cache hits (the first time each prompt was asked was always a miss). Median latency fell from **4,805 ms to 30 ms**, and throughput rose from 0.23 to 0.57 requests/s. Server-side, a cache hit takes under 1 ms; the rest is HTTP overhead on Windows.
 
-These are small samples (12 requests per alias). Re-run with more `--runs` before quoting them. Output quality is **not** measured by this script; judge it separately with a small rubric.
+These are small samples (12 requests per alias). Re-run with more `--runs` before quoting them. `benchmark.py` measures speed only; quality is measured separately (below).
+
+### Load testing
+
+Load is generated with the same script, at fixed concurrency:
+
+```powershell
+# start the gateway with the per-key rate limit off, or it will cap the test at 60 req/min:
+$env:LLMOPS_RATE_LIMIT_PER_MINUTE="0"; .\run.bat
+.\.venv\Scripts\python scripts\benchmark.py --models echo --runs 50 --concurrency 8 --warmup 3
+```
+
+**Gateway capacity** (mock backend, 200 requests per run, load generator on the same 4-core laptop):
+
+| concurrent clients | throughput before → after fix | p50 latency after | p99 latency before → after fix |
+|---|---|---|---|
+| 1 | 43 → **126 req/s** | 7 ms | 59 → 21 ms |
+| 8 | 24 → **99 req/s** | 58 ms | 5,605 → 552 ms |
+| 32 | 54 → **120 req/s** | 196 ms | 3,546 → 650 ms |
+
+**Bottleneck found by the load test.** With 8 concurrent clients, throughput fell *below* the single-client rate, and p99 latency hit ~5.6 s, which is SQLite's busy timeout. Every request writes a record, so concurrent requests were waiting on SQLite's write lock. Switching SQLite to **WAL mode** with `synchronous=NORMAL` (`app/db/database.py`) let readers proceed during writes, roughly **tripled throughput** at every level, and cut p99 at 8 clients by about 10x. Throughput now levels off around 100–125 req/s, the limit of one Python worker. For more, run several uvicorn workers with PostgreSQL and Redis.
+
+**Real models under concurrency** (streaming, 12 requests, `max_tokens` 96):
+
+| alias → backend | clients | throughput | TTFT p50 | errors |
+|---|---|---|---|---|
+| `fast` → local qwen2.5:1.5b (provider concurrency 1) | 1 | 0.24 req/s | 0.37 s | 0 |
+| | 4 | 0.26 req/s | 6.7 s | 0 |
+| `analysis` → Groq GPT-OSS 120B (provider concurrency 4) | 1 | 1.5 req/s | 0.46 s | 0 |
+| | 4 | **4.3 req/s** | 0.43 s | 0 |
+
+The local backend is limited to one generation at a time, so extra clients **queue** (TTFT grows from waiting) instead of overloading the 8 GB machine, and nothing fails. The hosted backend scales almost linearly. This is the trade-off the routing aliases expose.
+
+### Answer-quality evaluation
+
+```powershell
+.\.venv\Scripts\python scripts\quality_eval.py --models fast general analysis
+```
+
+There are 12 fixed questions across 6 categories: factual, arithmetic, reasoning, code output, instruction following, and extraction. Each has a **deterministic check** (exact value, regex, JSON structure, sentence count) rather than an LLM judge, so scores are reproducible and don't favour any model.
+- **Correct** means the right answer.
+- **Strict** means right *and* following the format instruction (for example "reply with just the number").
+
+Raw answers are saved in `benchmarks/quality/` for manual review. Each local model was run with the other unloaded (see Limitations). Settings: temperature 0, seed 42.
+
+| alias → model | correct | strict | factual | arithmetic | reasoning | code | instruction | extraction | median latency |
+|---|---|---|---|---|---|---|---|---|---|
+| `fast` → qwen2.5:1.5b (local) | 8/12 | 7/12 | 3/3 | 1/2 | 1/2 | 0/2 | 1/2 | 1/1 | **0.44 s** |
+| `general` → qwen3.5:4b (local) | 10/12 | 10/12 | 3/3 | 1/2 | 2/2 | 1/2 | 2/2 | 1/1 | 2.6 s |
+| `analysis` → GPT-OSS 120B (Groq) | **12/12** | **12/12** | 3/3 | 2/2 | 2/2 | 2/2 | 2/2 | 1/1 | **0.42 s** |
+
+What this shows:
+- The 1.5B model handles simple facts and extraction well but fails multi-step arithmetic and code tracing. Those requests belong on `general` or `analysis`, which supports the alias design.
+- The hosted model was both the most accurate and, over the network, as fast as the small local model.
+- 12 items is a sanity check, not a leaderboard: one item is about 8 points. Extend `ITEMS` in the script for stronger conclusions.
 
 ---
 
@@ -420,12 +476,17 @@ Switching to Postgres starts from an empty database, so it is re-seeded from `co
 - On 8 GB RAM with CPU inference:
   - expect about 14 tokens/s (1.5B) or about 5 tokens/s (4B);
   - the first request after about 5 idle minutes, or after Ollama swaps models, reloads the model (~35–40 s for the 4B);
-  - concurrent requests to the same Ollama provider queue, one generation at a time.
+  - concurrent requests to the same Ollama provider queue, one generation at a time;
+  - **both local models loaded at once, plus other apps, can exhaust RAM.** During testing, free memory dropped to 0.3 GB, Windows paged the 4B model to disk, and generation slowed past the 180 s timeout. The gateway handled it as designed: it stayed up, marked the provider unhealthy, and fell back. To avoid this, close heavy apps, or set the Windows environment variable `OLLAMA_MAX_LOADED_MODELS=1`. That trades memory safety for a ~35 s reload whenever you alternate between aliases.
+- SQLite is fine for one gateway process (WAL mode, ~100+ req/s). Use PostgreSQL for several processes.
 - The Docker/Grafana/Postgres/Redis path is provided but was not executed on the development machine.
 
 ## Resume wording (only what's implemented and measured)
 
-> **LLMOps Platform: Multi-Provider LLM Gateway & Observability** (Python, FastAPI, SQLAlchemy, Prometheus, Ollama)
-> Built a centralised LLM gateway with provider abstraction (native Ollama and OpenAI-compatible adapters), alias-based deterministic routing with health-aware failover, bounded retries and timeouts, tenant-scoped response caching, OpenAI-compatible SSE streaming with time-to-first-token telemetry, hashed API-key auth with scopes, per-key rate limiting, persistent request telemetry, Prometheus metrics and an operations dashboard. Covered by 94 automated unit, integration, failure and security tests. On CPU-only hardware, measured ~24 ms median gateway overhead. Routing short requests to a 1.5B model gave 352 ms median time-to-first-token (2.9x the 4B model's throughput). Response caching cut median latency from 4.8 s to 30 ms on a repeated workload.
+> **LLMOps Platform: Multi-Provider LLM Gateway & Observability** (Python, FastAPI, SQLAlchemy, Prometheus, Ollama, Groq)
+> Built a centralised LLM gateway routing between local (Ollama) and hosted (Groq) models through one OpenAI-compatible API. It provides alias-based routing with health-aware failover, bounded retries and timeouts, SSE streaming with time-to-first-token telemetry, tenant-scoped response caching, hashed API-key auth, rate limiting, request telemetry, Prometheus metrics and an operations dashboard. Covered by 95 automated tests.
+> - Load testing exposed a SQLite write-lock bottleneck (p99 5.6 s at 8 clients); enabling WAL mode tripled throughput to ~100–125 req/s and cut p99 latency about 10x.
+> - Built a deterministic 12-item quality evaluation across three model tiers (1.5B local: 8/12, 4B local: 10/12, 120B hosted: 12/12) to justify routing aliases.
+> - Measured 0.35 s median time-to-first-token on the 1.5B model, and caching cut repeated-request latency from 4.8 s to 30 ms.
 
 Re-measure with more runs before using numbers.
