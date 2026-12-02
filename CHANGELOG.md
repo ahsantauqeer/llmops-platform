@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.1.0 (unreleased)
+## v1.1.0 (2026-12-02)
 
 Support for ResearchPilot and the distilled evidence judge (Project 3, rp-judge).
 
