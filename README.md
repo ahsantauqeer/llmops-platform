@@ -241,9 +241,8 @@ Because the API is OpenAI-shaped, the official `openai` Python SDK also works: `
 **Used by:** [ResearchPilot](https://github.com/ahsantauqeer/researchpilot) (every model call, with
 `EVALUATE_MODEL=judge` for the evidence judge) and [rp-judge](https://github.com/ahsantauqeer/rp-judge)
 (teacher labelling through `teacher`, and evaluation of every judge). Register the judge aliases on an existing
-database with `python scripts/register_judge.py`. The `judge` alias serves the local Ollama model
-`rp-judge:q8`. The Q4 version is published as
-[`ahsanashlad2011/rp-judge:q4`](https://ollama.com/ahsanashlad2011/rp-judge) and served by `judge-q4`
+database with `python scripts/register_judge.py`. The `judge` alias serves `rp-judge:q8` and `judge-q4` serves
+`rp-judge:q4`. Both are published as [`ahsanashlad2011/rp-judge`](https://ollama.com/ahsanashlad2011/rp-judge)
 ([model card](https://github.com/ahsantauqeer/rp-judge/blob/main/MODEL_CARD.md)).
 
 ### Streaming
