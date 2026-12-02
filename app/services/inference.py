@@ -4,6 +4,11 @@ Two entry points share validation, routing, caching and recording:
   complete()      -- normal JSON response
   start_stream()  -- Server-Sent Events (OpenAI chunk format)
 
+Request deadline: every request gets one time budget (settings.request_deadline_s, or the
+client's smaller `deadline_s`). Queue waits, attempts, retry backoff and fallbacks all draw on
+it, and each attempt is capped at the time remaining, so fallbacks can no longer add up to
+several times a model's timeout (the 771 s incident). When it runs out: 504 request_deadline_exceeded.
+
 Streaming failure semantics:
   * Before the first token, retries and fallback work exactly as for normal
     requests, and a total failure is returned as a normal HTTP error (JSON).
@@ -44,6 +49,7 @@ logger = logging.getLogger(__name__)
 # Final error category -> (HTTP status, public error code)
 ERROR_MAP = {
     "timeout": (504, "provider_timeout"),
+    "deadline": (504, "request_deadline_exceeded"),
     "queue_timeout": (503, "provider_busy"),
     "connection": (503, "provider_unavailable"),
     "rate_limited": (503, "provider_rate_limited"),
@@ -56,6 +62,29 @@ ERROR_MAP = {
 # Categories where trying the next candidate makes sense.
 FALLBACK_OK = {"timeout", "queue_timeout", "connection", "rate_limited", "server_error",
                "malformed_response", "model_not_found", "auth"}
+
+
+class Deadline:
+    """Absolute monotonic deadline for one request. A `None` budget means no deadline."""
+
+    def __init__(self, budget_s: float | None):
+        self.budget_s = budget_s
+        self.at = time.monotonic() + budget_s if budget_s else None
+
+    def remaining(self) -> float | None:
+        return None if self.at is None else self.at - time.monotonic()
+
+    def cap(self, timeout_s: float) -> tuple[float, bool]:
+        """(timeout to use for the next step, whether the deadline is what limits it)."""
+        rem = self.remaining()
+        if rem is None or rem >= timeout_s:
+            return timeout_s, False
+        if rem <= 0:
+            raise self.exceeded()
+        return rem, True
+
+    def exceeded(self) -> ProviderError:
+        return ProviderError("deadline", f"request deadline of {self.budget_s:g}s exceeded")
 
 
 @dataclass
@@ -203,12 +232,19 @@ class InferenceService:
         self._background.add(task)
         task.add_done_callback(self._background.discard)
 
-    async def _acquire(self, model: ModelConfig) -> asyncio.Semaphore:
+    def _deadline(self, chat: ChatCompletionRequest) -> Deadline:
+        budgets = [b for b in (self.settings.request_deadline_s, chat.deadline_s) if b]
+        return Deadline(min(budgets) if budgets else None)
+
+    async def _acquire(self, model: ModelConfig, deadline: Deadline | None = None) -> asyncio.Semaphore:
         """Wait (bounded) for a free slot on a concurrency-limited provider."""
         sem = self.registry.semaphore(model.provider_id)
+        wait_s, by_deadline = deadline.cap(model.timeout_s) if deadline else (model.timeout_s, False)
         try:
-            await asyncio.wait_for(sem.acquire(), timeout=model.timeout_s)
+            await asyncio.wait_for(sem.acquire(), timeout=wait_s)
         except TimeoutError:
+            if by_deadline:
+                raise deadline.exceeded()
             raise ProviderError("queue_timeout", "timed out waiting for a free provider slot")
         return sem
 
@@ -223,20 +259,30 @@ class InferenceService:
 
     # ------------------------------------------------------------------ non-streaming
 
-    async def _call_with_retries(self, model: ModelConfig, req: ProviderRequest) -> tuple[ProviderResponse, int]:
+    async def _call_with_retries(self, model: ModelConfig, req: ProviderRequest,
+                                 deadline: Deadline | None = None) -> tuple[ProviderResponse, int]:
         adapter = self.registry.adapter(model.provider_id)
+        deadline = deadline or Deadline(None)
         attempts = 0
         while True:
             attempts += 1
             start = time.monotonic()
             try:
-                sem = await self._acquire(model)
+                sem = await self._acquire(model, deadline)
                 try:
-                    remaining = max(1.0, model.timeout_s - (time.monotonic() - start))
+                    remaining = max(0.05, model.timeout_s - (time.monotonic() - start))
+                    remaining, by_deadline = deadline.cap(remaining)
                     req.timeout_s = remaining
-                    resp = await asyncio.wait_for(adapter.chat(req), timeout=remaining + 1)
-                except TimeoutError:
-                    raise ProviderError("timeout", f"no response within {model.timeout_s}s")
+                    try:
+                        resp = await asyncio.wait_for(adapter.chat(req), timeout=remaining + 1)
+                    except TimeoutError:
+                        if by_deadline:
+                            raise deadline.exceeded()
+                        raise ProviderError("timeout", f"no response within {model.timeout_s}s")
+                    except ProviderError as err:
+                        if err.category == "timeout" and by_deadline:
+                            raise deadline.exceeded() from err
+                        raise
                 finally:
                     sem.release()
                 self.health.mark_success(model.provider_id)
@@ -245,16 +291,22 @@ class InferenceService:
                 err.attempts = attempts
                 self._note_provider_error(model, err)
                 if err.retryable and attempts <= model.max_retries:
-                    await asyncio.sleep(backoff_s(err.category, attempts - 1))
+                    wait = backoff_s(err.category, attempts - 1)
+                    rem = deadline.remaining()
+                    if rem is not None and rem <= wait:
+                        raise  # no budget left for another attempt; report the real failure
+                    await asyncio.sleep(wait)
                     continue
                 raise
 
     async def _execute(self, plan: RoutePlan, chat: ChatCompletionRequest, messages: list[dict]) -> Outcome:
         total_attempts = 0
         last_err: ProviderError | None = None
+        deadline = self._deadline(chat)
         for model in plan.candidates:
             try:
-                resp, n = await self._call_with_retries(model, self._provider_request(model, chat, messages))
+                resp, n = await self._call_with_retries(model, self._provider_request(model, chat, messages),
+                                                        deadline)
                 return Outcome(resp, model, total_attempts + n, fallback_used=model.id != plan.primary.id)
             except ProviderError as err:
                 total_attempts += getattr(err, "attempts", 1)
@@ -368,6 +420,7 @@ class InferenceService:
         total_attempts = 0
         last_err: ProviderError | None = None
         started = False
+        deadline = self._deadline(chat)
         try:
             for model in plan.candidates:
                 adapter = self.registry.adapter(model.provider_id)
@@ -376,14 +429,21 @@ class InferenceService:
                     attempts += 1
                     t0 = time.monotonic()
                     try:
-                        sem = await self._acquire(model)
+                        sem = await self._acquire(model, deadline)
                         req = self._provider_request(model, chat, messages)
-                        req.timeout_s = max(1.0, model.timeout_s - (time.monotonic() - t0))
+                        try:
+                            req.timeout_s, by_deadline = deadline.cap(
+                                max(0.05, model.timeout_s - (time.monotonic() - t0)))
+                        except ProviderError:
+                            sem.release()
+                            raise
                         agen = adapter.stream(req)
                         try:
                             try:
                                 chunk = await asyncio.wait_for(anext(agen), timeout=req.timeout_s + 1)
                             except TimeoutError:
+                                if by_deadline:
+                                    raise deadline.exceeded()
                                 raise ProviderError("timeout", f"no first token within {model.timeout_s}s")
                             except StopAsyncIteration:
                                 raise ProviderError("malformed_response", "stream ended before any output")
@@ -395,10 +455,13 @@ class InferenceService:
                                 await queue.put(("chunk", chunk))
                                 if chunk.done:
                                     break
+                                # Idle timeout between chunks, also capped by the request deadline.
+                                gap_s, gap_by_deadline = deadline.cap(model.timeout_s)
                                 try:
-                                    # Idle timeout between chunks (not a cap on total generation time).
-                                    chunk = await asyncio.wait_for(anext(agen), timeout=model.timeout_s)
+                                    chunk = await asyncio.wait_for(anext(agen), timeout=gap_s)
                                 except TimeoutError:
+                                    if gap_by_deadline:
+                                        raise deadline.exceeded()
                                     raise ProviderError("timeout", f"stream stalled for {model.timeout_s}s")
                                 except StopAsyncIteration:
                                     raise ProviderError("malformed_response", "stream ended without completion")
@@ -412,8 +475,10 @@ class InferenceService:
                         if started:
                             await queue.put(("error", err))
                             return
-                        if err.retryable and attempts <= model.max_retries:
-                            await asyncio.sleep(backoff_s(err.category, attempts - 1))
+                        rem = deadline.remaining()
+                        wait = backoff_s(err.category, attempts - 1)
+                        if err.retryable and attempts <= model.max_retries and (rem is None or rem > wait):
+                            await asyncio.sleep(wait)
                             continue
                         total_attempts += attempts
                         last_err = err

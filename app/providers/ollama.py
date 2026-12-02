@@ -19,6 +19,18 @@ from app.providers.base import (
 _TOP_LEVEL = {"think", "keep_alive", "format"}
 
 
+def ollama_format(response_format: dict | None):
+    """OpenAI response_format -> Ollama `format` ("json" or a JSON schema). None = leave unset."""
+    if not response_format:
+        return None
+    kind = response_format.get("type")
+    if kind == "json_object":
+        return "json"
+    if kind == "json_schema":
+        return (response_format.get("json_schema") or {}).get("schema")
+    return None
+
+
 class OllamaAdapter(ProviderAdapter):
     type_name = "ollama"
 
@@ -44,6 +56,12 @@ class OllamaAdapter(ProviderAdapter):
                 options.setdefault(k, v)  # e.g. num_ctx; request params win
         if options:
             payload["options"] = options
+        # Request-level structured output and reasoning override the registry defaults.
+        fmt = ollama_format(p.get("response_format"))
+        if fmt is not None:
+            payload["format"] = fmt
+        if p.get("reasoning_effort") == "none":
+            payload["think"] = False
         return payload
 
     @staticmethod

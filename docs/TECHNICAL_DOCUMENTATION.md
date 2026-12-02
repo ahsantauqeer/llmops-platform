@@ -474,3 +474,27 @@ CI (`.github/workflows/tests.yml`) runs the default suite on Python 3.12 and 3.1
 5. Per-key quotas and usage budgets; cost-aware routing for hosted providers.
 6. A GPU backend (vLLM) through the existing OpenAI-compatible adapter.
 7. Alembic migrations; TLS termination; admin audit log.
+
+---
+
+## 12. Changes since v1.0
+
+Sections 1–11 describe v1.0 as measured on 30 Nov 2026 and are left unchanged. v1.1 adds what the
+distilled evidence judge (Project 3, rp-judge) and ResearchPilot need. Details: `CHANGELOG.md`.
+
+| Change | Why | Where |
+|---|---|---|
+| **Per-request deadline budget** (default 300 s, `deadline_s` to lower it) shared across queueing, attempts, backoff and fallbacks; each step is capped at the time remaining; `504 request_deadline_exceeded` | Closes limitation 1 in §11: per-candidate timeouts added up to 771 s | `Deadline` in `app/services/inference.py` |
+| **`response_format` passthrough** (OpenAI-compatible as-is; Ollama as `format`) | ResearchPilot sends JSON mode on every call; v1.0 rejected the unknown field with 422 | `app/schemas/chat.py`, `app/providers/ollama.py` |
+| **Per-request `reasoning_effort`** | Teacher labelling runs gpt-oss-120b at `medium` without changing the `analysis` alias | same |
+| **`judge` alias** (`rp-judge:q8`, 4B fallback) and evaluation aliases `judge-q4`, `judge-base`, `judge-4b`, all with explicit `num_ctx` | Serve the distilled judge; evaluate every judge through the same path | `config/models.yaml`, `scripts/register_judge.py` |
+| **`teacher` alias** on OpenRouter (gpt-oss-120b pinned to DeepInfra bf16), `helper` and `grader` on Groq | Consistent teacher labels; question writing and answer grading | same |
+
+Design notes:
+
+- A deadline-capped attempt that times out is reported as `deadline`, not `timeout`, so it does **not**
+  mark the provider unhealthy: the provider wasn't slow, the request ran out of budget.
+- Retry backoff is skipped when it would not leave time for another attempt, and the real error is returned.
+- The deadline is not a fallback-eligible category: once the budget is gone, no further candidate is tried.
+
+Tests: 107 (97 from v1.0 plus 10 in `tests/integration/test_v11_judge_support.py`).

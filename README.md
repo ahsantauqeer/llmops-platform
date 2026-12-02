@@ -241,6 +241,19 @@ Because the API is OpenAI-shaped, the official `openai` Python SDK also works: `
 | `GET /admin/stats?window_minutes=60` | admin | Aggregates: P50/P95/P99 per model, error rate, cache ratio |
 | `GET /admin/requests?limit=50` | admin | Recent request records |
 
+### Request extensions (v1.1)
+
+| Field | Meaning |
+|---|---|
+| `response_format` | OpenAI shape: `{"type": "json_object"}` or `{"type": "json_schema", "json_schema": {"schema": {...}}}`. Forwarded to OpenAI-compatible providers; sent to Ollama as `format`. |
+| `reasoning_effort` | `none`, `low`, `medium` or `high`. Overrides the model's option for this request; `none` disables Ollama thinking. |
+| `deadline_s` | Total time budget for this request across queueing, retries and fallbacks. Capped by `LLMOPS_REQUEST_DEADLINE_S` (default 300 s). Exceeded: `504 request_deadline_exceeded`. |
+| `allow_fallback`, `cache` | As in v1.0. |
+
+**Used by:** ResearchPilot (every model call, with `EVALUATE_MODEL=judge` for the evidence judge) and
+rp-judge (teacher labelling through `teacher`, and evaluation of every judge). Register the judge aliases
+on an existing database with `python scripts/register_judge.py`.
+
 ### Streaming
 
 Send `"stream": true` to receive Server-Sent Events in OpenAI's `chat.completion.chunk` format. The official OpenAI SDKs work with `stream=True`.

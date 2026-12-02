@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     max_body_bytes: int = 256_000
     max_input_chars: int = 48_000
     max_output_tokens: int = 4096
+    # One time budget per request, shared by queueing, retries and fallbacks (0 = no deadline).
+    # Clients can ask for less with `deadline_s`, never more.
+    request_deadline_s: float = 300.0
 
     # Provider health checking
     health_check_interval_s: int = 30

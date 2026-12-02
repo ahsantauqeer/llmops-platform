@@ -26,6 +26,16 @@ providers:
     max_concurrency: 4
     enabled: false              # enable after setting GROQ_API_KEY (see README)
 
+  # rp-judge's teacher (gpt-oss-120b). The teacher model pins one upstream (DeepInfra bf16, no provider
+  # fallback) through request options, so every label comes from the same weights and precision.
+  - id: openrouter
+    name: OpenRouter (hosted, optional)
+    type: openai_compatible
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    max_concurrency: 8
+    enabled: false              # enable after setting OPENROUTER_API_KEY
+
   - id: mock
     name: In-process mock
     type: mock
@@ -110,6 +120,57 @@ models:
     max_retries: 0
     context_limit: 4096
     options: {think: false}
+
+  # judge: the distilled 1.5B evidence judge for ResearchPilot's evaluate step (Project 3, rp-judge).
+  # Created with `ollama create rp-judge:q8 -f serving/Modelfile.q8` in the rp-judge repo (Q8 is served: 92%
+  # parity with the trained model, 79.6% test accuracy vs 70.9% for the 4B). Until that model exists,
+  # requests fall back to the 4B model (model_not_found is fallback-eligible). 90 s covers a cold CPU start.
+  # On an existing database, register these with: python scripts/register_judge.py
+  - id: rp-judge-q8
+    display_name: Distilled evidence judge (Qwen2.5-1.5B LoRA, Q8_0) - served
+    alias: judge
+    provider_id: ollama-local
+    provider_model: "rp-judge:q8"
+    priority: 10
+    timeout_s: 90
+    max_retries: 0
+    context_limit: 4096
+    tags: [local, cpu, distilled]
+    options: {temperature: 0, num_ctx: 4096}
+  - id: rp-judge-q4
+    display_name: Distilled evidence judge (Q4_K_M, 94% parity) - evaluation alias
+    alias: judge-q4
+    provider_id: ollama-local
+    provider_model: "rp-judge:q4"
+    priority: 10
+    timeout_s: 60
+    max_retries: 0
+    context_limit: 4096
+    tags: [local, cpu, distilled]
+    options: {temperature: 0, num_ctx: 4096}
+  - id: judge-4b-fallback
+    display_name: Qwen 3.5 4B (fallback for judge)
+    alias: judge
+    provider_id: ollama-local
+    provider_model: "qwen3.5:4b"
+    priority: 1
+    timeout_s: 180
+    max_retries: 0
+    context_limit: 4096
+    options: {think: false, num_ctx: 4096}
+
+  # teacher: labels rp-judge's training data. Callers pass allow_fallback=false.
+  - id: openrouter-gpt-oss-120b-deepinfra
+    display_name: GPT-OSS 120B via OpenRouter, pinned to DeepInfra bf16
+    alias: teacher
+    provider_id: openrouter
+    provider_model: "openai/gpt-oss-120b"
+    priority: 10
+    timeout_s: 120
+    max_retries: 2
+    context_limit: 131072
+    tags: [hosted, teacher]
+    options: {provider: {order: ["deepinfra/bf16"], allow_fallbacks: false, require_parameters: true}}
 
   # echo: zero-cost mock, useful for measuring gateway overhead and for demos
   - id: mock-echo
